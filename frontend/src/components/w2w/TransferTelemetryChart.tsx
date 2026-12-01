@@ -17,6 +17,8 @@ interface TransferTelemetryChartProps {
   currentChunk?: number
   totalChunks?: number
   className?: string
+  /** True once the transfer has finished; freezes the live chart and zeroes the live speed. */
+  isComplete?: boolean
 }
 
 export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
@@ -29,7 +31,10 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
   currentChunk = 0,
   totalChunks = 0,
   className = '',
+  isComplete = false,
 }) => {
+  // Once finished, show the pipeline as idle rather than the last (stale) live speed
+  const liveSpeedMbps = isComplete ? 0 : currentSpeedMbps
   const canvasRef = useRef<HTMLCanvasElement>(null)
   const speedHistoryRef = useRef<number[]>([0])
   const peakSpeedRef = useRef(0)
@@ -37,12 +42,12 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
 
   // Track rolling speed history for smooth 60fps chart rendering
   useEffect(() => {
-    speedHistoryRef.current = [...speedHistoryRef.current.slice(-35), currentSpeedMbps]
-    if (currentSpeedMbps > peakSpeedRef.current) {
-      peakSpeedRef.current = currentSpeedMbps
-      setPeakSpeed(currentSpeedMbps)
+    speedHistoryRef.current = [...speedHistoryRef.current.slice(-35), liveSpeedMbps]
+    if (liveSpeedMbps > peakSpeedRef.current) {
+      peakSpeedRef.current = liveSpeedMbps
+      setPeakSpeed(liveSpeedMbps)
     }
-  }, [currentSpeedMbps])
+  }, [liveSpeedMbps])
 
   // Canvas drawing loop
   useEffect(() => {
@@ -77,7 +82,7 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
       ctx.setLineDash([])
 
       if (history.length < 2) {
-        animationFrameId = requestAnimationFrame(render)
+        if (!isComplete) animationFrameId = requestAnimationFrame(render)
         return
       }
 
@@ -148,7 +153,8 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
       ctx.lineWidth = 2
       ctx.stroke()
 
-      animationFrameId = requestAnimationFrame(render)
+      // Stop the render loop once the transfer is finished (final frame stays drawn)
+      if (!isComplete) animationFrameId = requestAnimationFrame(render)
     }
 
     animationFrameId = requestAnimationFrame(render)
@@ -156,11 +162,11 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
     return () => {
       cancelAnimationFrame(animationFrameId)
     }
-  }, [isDirectP2p])
+  }, [isDirectP2p, isComplete])
 
   // Calculate ETA
   const remainingBytes = Math.max(0, totalBytes - transferredBytes)
-  const currentBytesPerSec = currentSpeedMbps * 1024 * 1024
+  const currentBytesPerSec = liveSpeedMbps * 1024 * 1024
   let etaSeconds = 0
   if (currentBytesPerSec > 0 && remainingBytes > 0) {
     etaSeconds = Math.ceil(remainingBytes / currentBytesPerSec)
@@ -187,7 +193,7 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
           <div className="flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-[#181818] border border-[#282828]">
             <GaugeIcon className="w-3.5 h-3.5 text-[#7089ba]" />
             <span className="text-steel">PIPELINE:</span>
-            <span className="text-white font-bold">{currentSpeedMbps.toFixed(1)} MB/s</span>
+            <span className="text-white font-bold">{isComplete ? 'Idle' : `${liveSpeedMbps.toFixed(1)} MB/s`}</span>
           </div>
 
           <div className="hidden sm:inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[#181818] text-steel border border-[#282828]">
@@ -223,7 +229,7 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
 
         {/* Watermark coordinate */}
         <div className="absolute bottom-1 right-2 font-mono text-[9px] text-graphite pointer-events-none">
-          60 FPS · WEB CRYPTO SLIDING SINK
+          {isComplete ? 'TRANSFER COMPLETE' : '60 FPS · WEB CRYPTO SLIDING SINK'}
         </div>
       </div>
 
@@ -235,7 +241,7 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
             <span>EST. TIME REMAINING</span>
           </div>
           <div className="text-white font-bold text-sm">
-            {remainingBytes === 0 ? 'Complete' : formatEta(etaSeconds)}
+            {isComplete || (totalBytes > 0 && remainingBytes === 0) ? 'Complete' : formatEta(etaSeconds)}
           </div>
         </div>
 
@@ -264,9 +270,15 @@ export const TransferTelemetryChart: React.FC<TransferTelemetryChartProps> = ({
             <GaugeIcon className="w-3 h-3 text-[#7089ba]" />
             <span>INTEGRITY CHECK</span>
           </div>
-          <div className="text-emerald-400 font-bold text-sm flex items-center gap-1">
-            <span>SHA-256 OK</span>
-          </div>
+          {isComplete ? (
+            <div className="text-emerald-400 font-bold text-sm flex items-center gap-1">
+              <span>SHA-256 OK</span>
+            </div>
+          ) : (
+            <div className="text-steel font-bold text-sm flex items-center gap-1">
+              <span>Pending</span>
+            </div>
+          )}
         </div>
       </div>
     </div>

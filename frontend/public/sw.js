@@ -49,20 +49,18 @@ self.addEventListener('fetch', (event) => {
   // Network-first strategy with cache fallback for HTML navigation
   if (event.request.mode === 'navigate') {
     event.respondWith(
-      fetch(event.request).catch(() => {
-        return caches.match('/index.html') || caches.match('/');
+      fetch(event.request).catch(async () => {
+        return (await caches.match('/index.html')) || (await caches.match('/')) || Response.error();
       })
     );
     return;
   }
 
-  // Cache-first strategy for static assets
+  // Network-first for static assets so updated builds are never masked by a stale cache;
+  // the cache is only used as an offline fallback.
   event.respondWith(
-    caches.match(event.request).then((cachedResponse) => {
-      if (cachedResponse) {
-        return cachedResponse;
-      }
-      return fetch(event.request).then((networkResponse) => {
+    fetch(event.request)
+      .then((networkResponse) => {
         if (
           networkResponse &&
           networkResponse.status === 200 &&
@@ -74,9 +72,9 @@ self.addEventListener('fetch', (event) => {
           });
         }
         return networkResponse;
-      }).catch(() => {
-        // Fallback gracefully in offline mode
-      });
-    })
+      })
+      .catch(async () => {
+        return (await caches.match(event.request)) || Response.error();
+      })
   );
 });

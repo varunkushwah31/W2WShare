@@ -387,6 +387,7 @@ export const ReceivePanel: React.FC<ReceivePanelProps> = ({
     let priorCompletedChunks = 0
     const startTime = Date.now()
     const DOWNLOAD_CONCURRENCY = 6
+    let lastUiUpdateTs = 0
 
     const results: ReceivedFileItem[] = []
 
@@ -422,11 +423,18 @@ export const ReceivePanel: React.FC<ReceivePanelProps> = ({
             decryptedChunks[cIdx] = decryptedChunk
             completedChunksForFile++
             downloadedBytesTotal += decryptedChunk.byteLength
+
+            // Throttle React re-renders: on LAN a 2MB chunk can land every few ms
+            const nowTs = Date.now()
+            const isLastChunkOfFile = completedChunksForFile >= totalChunks
+            if (!isLastChunkOfFile && nowTs - lastUiUpdateTs < 100) continue
+            lastUiUpdateTs = nowTs
+
             setTransferredBytes(downloadedBytesTotal)
             setCurrentChunkIndex(completedChunksForFile)
             setStatusText(`Downloading & authenticating chunks (${completedChunksForFile}/${totalChunks}) - ${meta.fileName}`)
 
-            const elapsedSec = (Date.now() - startTime) / 1000
+            const elapsedSec = (nowTs - startTime) / 1000
             if (elapsedSec > 0) {
               const speed = downloadedBytesTotal / (1024 * 1024) / elapsedSec
               setDownloadSpeedMbps(speed)
@@ -1170,7 +1178,7 @@ export const ReceivePanel: React.FC<ReceivePanelProps> = ({
               </div>
               <div className="flex items-center justify-between text-[11px] font-mono text-steel pt-0.5">
                 <span>Chunk {currentChunkIndex} / {totalChunksCount}</span>
-                {downloadSpeedMbps > 0 && (
+                {downloading && downloadSpeedMbps > 0 && (
                   <span className="text-emerald-400 font-semibold">{downloadSpeedMbps.toFixed(2)} MB/s</span>
                 )}
               </div>
@@ -1188,6 +1196,7 @@ export const ReceivePanel: React.FC<ReceivePanelProps> = ({
               originalSizeBytes={batchMetadata.reduce((acc, m) => acc + (m.originalSize || m.fileSize || 0), 0)}
               currentChunk={currentChunkIndex}
               totalChunks={totalChunksCount}
+              isComplete={!downloading && receivedFiles.length > 0}
             />
           )}
 

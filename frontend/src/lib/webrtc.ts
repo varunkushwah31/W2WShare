@@ -41,8 +41,8 @@ export type ChunkReceiveHandler = (
  * [8..9] uint16 totalPackets
  */
 const PACKET_HEADER_SIZE = 10
-const MAX_PACKET_SIZE = 64 * 1024 // 65,536 bytes (safe for all SCTP implementations)
-const PACKET_PAYLOAD_SIZE = MAX_PACKET_SIZE - PACKET_HEADER_SIZE // 65,526 bytes
+const DEFAULT_PACKET_SIZE = 64 * 1024 // 65,536 bytes (safe for all SCTP implementations)
+const MAX_NEGOTIATED_PACKET_SIZE = 256 * 1024 // Larger messages = far fewer syscalls/allocations per MB
 
 interface InFlightChunkAssembly {
   totalPackets: number
@@ -71,9 +71,13 @@ export class WebRtcPeerManager {
   private localStream: MediaStream | null = null
   private remoteStream: MediaStream | null = null
 
-  // Flow control watermarks (1MB high watermark, 256KB low watermark)
-  private readonly HIGH_WATER_MARK = 1024 * 1024
-  private readonly LOW_WATER_MARK = 256 * 1024
+  // Flow control watermarks: keep several MB in flight so the SCTP pipe never starves
+  // (browsers allow ~16MB buffered before send() throws).
+  private readonly HIGH_WATER_MARK = 6 * 1024 * 1024
+  private readonly LOW_WATER_MARK = 2 * 1024 * 1024
+
+  // Reused send buffer: RTCDataChannel/WebSocket copy on send(), so one scratch buffer is enough
+  private sendScratch: Uint8Array | null = null
   private drainResolvers: (() => void)[] = []
   private drainTimer: number | null = null
 
@@ -607,46 +611,51 @@ export class WebRtcPeerManager {
     try {
       this.updateState('STREAMING')
       const totalBytes = chunkData.byteLength
-      const totalPackets = Math.ceil(totalBytes / PACKET_PAYLOAD_SIZE) || 1
+      const packetSize = isDcOpen ? this.getNegotiatedPacketSize() : DEFAULT_PACKET_SIZE
+      const payloadSize = packetSize - PACKET_HEADER_SIZE
+      const totalPackets = Math.ceil(totalBytes / payloadSize) || 1
+
+      if (!this.sendScratch || this.sendScratch.byteLength < packetSize) {
+        this.sendScratch = new Uint8Array(packetSize)
+      }
+      const scratch = this.sendScratch
+      const view = new DataView(scratch.buffer)
 
       for (let packetIndex = 0; packetIndex < totalPackets; packetIndex++) {
-        const start = packetIndex * PACKET_PAYLOAD_SIZE
-        const end = Math.min(start + PACKET_PAYLOAD_SIZE, totalBytes)
+        const start = packetIndex * payloadSize
+        const end = Math.min(start + payloadSize, totalBytes)
         const sliceLen = end - start
 
-        // Build 10-byte binary packet header
-        const packet = new Uint8Array(PACKET_HEADER_SIZE + sliceLen)
-        const view = new DataView(packet.buffer)
+        // All awaits (backpressure) happen BEFORE the shared scratch buffer is filled, so the
+        // build-and-send below is synchronous and cannot interleave with a concurrent sendChunk().
+        if (isDcOpen && this.dataChannel) {
+          if (this.dataChannel.bufferedAmount > this.HIGH_WATER_MARK) {
+            await this.waitForBufferDrain()
+          }
+          if (this.dataChannel.readyState !== 'open') {
+            return false
+          }
+        } else if (isWsOpen && fallbackWs) {
+          if (fallbackWs.bufferedAmount > 512 * 1024) {
+            await this.waitForWsBufferDrain(fallbackWs)
+          }
+          if (fallbackWs.readyState !== WebSocket.OPEN) {
+            return false
+          }
+        }
+
+        // Build 10-byte binary packet header + payload in the shared scratch buffer
         view.setUint16(0, fileIndex)
         view.setUint32(2, chunkIndex)
         view.setUint16(6, packetIndex)
         view.setUint16(8, totalPackets)
-
-        // Copy slice payload into packet
-        packet.set(chunkData.subarray(start, end), PACKET_HEADER_SIZE)
+        scratch.set(chunkData.subarray(start, end), PACKET_HEADER_SIZE)
+        const packet = scratch.subarray(0, PACKET_HEADER_SIZE + sliceLen) as Uint8Array<ArrayBuffer>
 
         if (isDcOpen && this.dataChannel) {
-          // Flow control backpressure: maintain pipe saturation without overflowing SCTP buffer
-          if (this.dataChannel.bufferedAmount > this.HIGH_WATER_MARK) {
-            await this.waitForBufferDrain()
-          }
-
-          if (this.dataChannel.readyState !== 'open') {
-            return false
-          }
-
-          this.dataChannel.send(packet.buffer)
+          this.dataChannel.send(packet)
         } else if (isWsOpen && fallbackWs) {
-          // Flow control backpressure: wait for WebSocket buffer drain on large payloads
-          if (fallbackWs.bufferedAmount > 512 * 1024) {
-            await this.waitForWsBufferDrain(fallbackWs)
-          }
-
-          if (fallbackWs.readyState !== WebSocket.OPEN) {
-            return false
-          }
-
-          fallbackWs.send(packet.buffer)
+          fallbackWs.send(packet)
         }
 
         this.totalBytesTransferred += sliceLen
@@ -657,6 +666,18 @@ export class WebRtcPeerManager {
       console.warn('[WebRTC] Stream send error:', err)
       return false
     }
+  }
+
+  /**
+   * Largest message the peer accepts (SCTP max-message-size), capped for interoperability.
+   * Falls back to a conservative 64KB when the browser does not expose it.
+   */
+  private getNegotiatedPacketSize(): number {
+    const negotiated = this.pc?.sctp?.maxMessageSize
+    if (typeof negotiated === 'number' && Number.isFinite(negotiated) && negotiated >= DEFAULT_PACKET_SIZE) {
+      return Math.min(negotiated, MAX_NEGOTIATED_PACKET_SIZE)
+    }
+    return DEFAULT_PACKET_SIZE
   }
 
   public isChannelOpen(): boolean {

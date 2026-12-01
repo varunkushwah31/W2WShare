@@ -17,11 +17,17 @@ if (typeof window !== 'undefined') {
 
   // Register PWA service worker for mobile installation and offline support
   if ('serviceWorker' in navigator && window.location.protocol.startsWith('http')) {
-    window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch((err) => {
-        console.debug('[ServiceWorker] Registration skipped:', err)
+    if (import.meta.env.PROD) {
+      window.addEventListener('load', () => {
+        navigator.serviceWorker.register('/sw.js').catch((err) => {
+          console.debug('[ServiceWorker] Registration skipped:', err)
+        })
       })
-    })
+    } else {
+      // Dev: never let a service worker serve stale modules
+      void navigator.serviceWorker.getRegistrations().then((regs) => regs.forEach((r) => void r.unregister()))
+      void caches.keys().then((keys) => keys.forEach((k) => void caches.delete(k)))
+    }
   }
 }
 

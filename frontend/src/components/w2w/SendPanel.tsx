@@ -490,9 +490,9 @@ const NearbyPeerCard: React.FC<NearbyPeerCardProps> = ({
 function renderSessionStatusIndicator(transferDone: boolean, isTransferring: boolean) {
   if (transferDone) {
     return (
-      <div className="flex items-center gap-2 text-xs text-[#7089ba] font-mono">
+      <div className="flex items-center gap-2 text-xs text-emerald-400 font-mono">
         <CheckCircleIcon className="w-4 h-4" weight="bold" />
-        <span>Payload ready on local network. Receiver can claim PIN.</span>
+        <span>Transfer complete. All files delivered to the receiver.</span>
       </div>
     )
   }
@@ -1131,7 +1131,7 @@ const ActiveTransferSessionView: React.FC<ActiveTransferSessionViewProps> = ({
                     <span className="text-[10px] text-steel shrink-0">· {formatBytes(item.size)}</span>
                   </div>
                   <span className="text-[9px] bg-emerald-400/10 text-emerald-400 border border-emerald-400/20 px-1.5 py-0.5 rounded font-bold shrink-0">
-                    ACTIVE
+                    {transferDone ? 'SENT' : 'ACTIVE'}
                   </span>
                 </div>
               ))}
@@ -1180,7 +1180,7 @@ const ActiveTransferSessionView: React.FC<ActiveTransferSessionViewProps> = ({
             )}
           </span>
           <span className="text-steel">
-            {formatBytes(uploadedBytes)} / {formatBytes(totalEncryptedBytes || totalBytes)}
+            {formatBytes(Math.min(uploadedBytes, totalEncryptedBytes || totalBytes || uploadedBytes))} / {formatBytes(totalEncryptedBytes || totalBytes)}
             {transferEtaSeconds !== null && transferEtaSeconds > 0 && (
               <span className="text-[#7089ba] ml-2">ETA: {formatEta(transferEtaSeconds)}</span>
             )}
@@ -1202,7 +1202,9 @@ const ActiveTransferSessionView: React.FC<ActiveTransferSessionViewProps> = ({
               : statusMessage}
           </span>
           {transferSpeedMbps > 0 && (
-            <span className="text-emerald-400 font-semibold">{transferSpeedMbps.toFixed(2)} MB/s</span>
+            <span className="text-emerald-400 font-semibold">
+              {transferDone ? `avg ${transferSpeedMbps.toFixed(2)} MB/s` : `${transferSpeedMbps.toFixed(2)} MB/s`}
+            </span>
           )}
         </div>
       </div>
@@ -1217,6 +1219,7 @@ const ActiveTransferSessionView: React.FC<ActiveTransferSessionViewProps> = ({
         originalSizeBytes={originalTotalBytes}
         currentChunk={currentChunkInfo.current}
         totalChunks={currentChunkInfo.total}
+        isComplete={transferDone}
       />
 
       {/* Action buttons */}
@@ -1352,14 +1355,47 @@ export const SendPanel: React.FC<SendPanelProps> = ({
     try {
       setStatusMessage('Streaming live encrypted chunks directly to peer...')
 
-      const streamSingleFile = async (fIdx: number): Promise<void> => {
-        if (fIdx >= prepared.length) return
+      // Throttle React state updates (a 2MB chunk can complete in a few ms on LAN)
+      let lastUiUpdate = 0
+      const reportProgress = (cIdx: number, totalChunks: number, fileName: string, force = false) => {
+        const now = Date.now()
+        if (!force && now - lastUiUpdate < 100) return
+        lastUiUpdate = now
+        setUploadedBytes(uploadedBytesTotal)
+        setCurrentChunkInfo({ current: cIdx + 1, total: totalChunks })
+        const elapsedSec = (now - startTime) / 1000
+        if (elapsedSec > 0) {
+          const speed = uploadedBytesTotal / (1024 * 1024) / elapsedSec
+          setTransferSpeedMbps(speed)
+          const remainingBytes = Math.max(0, totalBytesAllFiles - uploadedBytesTotal)
+          if (speed > 0) {
+            setTransferEtaSeconds(Math.max(1, Math.round(remainingBytes / (speed * 1024 * 1024))))
+          }
+        }
+        setProgressPercent(Math.min(99, Math.round((uploadedBytesTotal / totalBytesAllFiles) * 100)))
+        setStatusMessage(`Live streaming chunk (${cIdx + 1}/${totalChunks}) - ${fileName}`)
+      }
+
+      // Pipeline: slice + AES-GCM encrypt upcoming chunks while the current one is on the wire,
+      // so the CPU and the network are busy at the same time instead of taking turns.
+      const PREFETCH_AHEAD = 3
+      for (let fIdx = 0; fIdx < prepared.length; fIdx++) {
         const p = prepared[fIdx]
         const totalChunks = p.metadata.totalChunks
+        const queue: Promise<Uint8Array>[] = []
+        let nextToSchedule = 0
+        const schedule = (limit: number) => {
+          while (nextToSchedule < Math.min(limit, totalChunks)) {
+            const pending = getChunkSlice(p, nextToSchedule++)
+            pending.catch(() => undefined) // error is surfaced when awaited below
+            queue.push(pending)
+          }
+        }
 
-        const sendChunkStep = async (cIdx: number): Promise<void> => {
-          if (cIdx >= totalChunks) return
-          const chunkData = await getChunkSlice(p, cIdx)
+        for (let cIdx = 0; cIdx < totalChunks; cIdx++) {
+          schedule(cIdx + 1 + PREFETCH_AHEAD)
+          const chunkData = await queue.shift()!
+
           const sent = rtc
             ? await rtc.sendChunk(fIdx, cIdx, totalChunks, chunkData, wsRef.current)
             : false
@@ -1369,34 +1405,10 @@ export const SendPanel: React.FC<SendPanelProps> = ({
           }
 
           uploadedBytesTotal += chunkData.length
-          setUploadedBytes(uploadedBytesTotal)
-          setCurrentChunkInfo({ current: cIdx + 1, total: totalChunks })
-
-          const elapsedSec = (Date.now() - startTime) / 1000
-          if (elapsedSec > 0) {
-            const speed = uploadedBytesTotal / (1024 * 1024) / elapsedSec
-            setTransferSpeedMbps(speed)
-            const remainingBytes = Math.max(0, totalBytesAllFiles - uploadedBytesTotal)
-            if (speed > 0) {
-              setTransferEtaSeconds(Math.max(1, Math.round(remainingBytes / (speed * 1024 * 1024))))
-            }
-          }
-
-          const percent = Math.min(
-            99,
-            Math.round((uploadedBytesTotal / totalBytesAllFiles) * 100)
-          )
-          setProgressPercent(percent)
-          setStatusMessage(`Live streaming chunk (${cIdx + 1}/${totalChunks}) - ${p.metadata.fileName}`)
-
-          return sendChunkStep(cIdx + 1)
+          reportProgress(cIdx, totalChunks, p.metadata.fileName)
         }
-
-        await sendChunkStep(0)
-        return streamSingleFile(fIdx + 1)
+        reportProgress(totalChunks - 1, totalChunks, p.metadata.fileName, true)
       }
-
-      await streamSingleFile(0)
 
       setProgressPercent(100)
       setTransferEtaSeconds(0)
